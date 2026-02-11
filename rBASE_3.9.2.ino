@@ -1,5 +1,5 @@
 /*
-  rBASE v3.11 - LoRa Messenger (Simplified)
+  rBASE v3.9.2 - LoRa Messenger (Simplified)
   - Ultra-fast bit-banged I2C on D6/D7 using direct port manipulation
   - Compose and transmit messages via LoRa radio
   - Scrollable sent & received message history
