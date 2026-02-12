@@ -16,6 +16,7 @@ bool showingAlert = false;         // true when new message alert is visible
 
 volatile bool receivedFlag = false;
 volatile bool transmittedFlag = false;
+bool txInProgress = false;
 
 // ================= I2C BIT-BANG (Direct Port) =================
 #define SDA_PIN 11  // D6 = P1.11
@@ -437,6 +438,8 @@ void handleKey(byte k) {
       int16_t state = radio.startTransmit(msgWithID.c_str());
       
       if (state == RADIOLIB_ERR_NONE) {
+        txInProgress = true;
+
         // Store in sent history only after TX starts
         sentHistory[sentCount % 5] = msgWithID;
         sentCount++;
@@ -523,11 +526,13 @@ void loop() {
   // Check if TX finished
   if (transmittedFlag) {
     transmittedFlag = false;
-    Serial.println("TX complete");
-
-    radio.finishTransmit();
-    // Go back to RX
-    radio.startReceive();
+    if (txInProgress) {
+      txInProgress = false;
+      Serial.println("TX complete");
+      radio.finishTransmit();
+      // Go back to RX
+      radio.startReceive();
+    }
   }
 
   // Check if RX received something
