@@ -10,9 +10,10 @@
 #include <RadioLib.h>
 
 // ================= GLOBAL STATE =================
-String lastAlertedMessage = "";    // tracks which message we last alerted for
 String newMessage = "";            // holds the latest received message
 bool showingAlert = false;         // true when new message alert is visible
+uint32_t txCounter = 0;            // monotonic packet id per sender
+String lastSeenPacketId = "";      // suppress repeated RX of same packet id
 
 // ================= I2C BIT-BANG (Direct Port) =================
 #define SDA_PIN 11  // D6 = P1.11
@@ -324,9 +325,53 @@ void drawSentPopup() {
 }
 
 String stripID(const String &msg) {
+  int firstColon = msg.indexOf(':');
+  if (firstColon == -1) return msg;
+
+  // New format: device_id:counter:payload
+  int secondColon = msg.indexOf(':', firstColon + 1);
+  if (secondColon != -1) return msg.substring(secondColon + 1);
+
+  // Backward-compatible format: device_id:payload
+  return msg.substring(firstColon + 1);
+}
+
+String packetID(const String &msg) {
+  int firstColon = msg.indexOf(':');
+  if (firstColon == -1) return "";
+  int secondColon = msg.indexOf(':', firstColon + 1);
+  if (secondColon == -1) return "";
+  return msg.substring(0, secondColon);
+}
+
+String senderPrefix(const String &msg) {
   int colonIndex = msg.indexOf(':');
-  if (colonIndex != -1) return msg.substring(colonIndex + 1);
-  return msg;
+  if (colonIndex == -1) return msg;
+  return msg.substring(0, colonIndex);
+}
+
+bool isOwnMessage(const String &msg) {
+  return senderPrefix(msg) == String(DEVICE_ID);
+}
+
+String fallbackPacketKey(const String &msg) {
+  // Older packets without counter still get duplicate suppression.
+  return String("legacy:") + msg;
+}
+
+String packetKey(const String &msg) {
+  String id = packetID(msg);
+  if (id.length() > 0) return id;
+  return fallbackPacketKey(msg);
+}
+
+bool isDuplicatePacket(const String &msg) {
+  String key = packetKey(msg);
+  return key.length() > 0 && key == lastSeenPacketId;
+}
+
+void markPacketSeen(const String &msg) {
+  lastSeenPacketId = packetKey(msg);
 }
 
 void drawNewMessageScreen() {
@@ -415,7 +460,8 @@ void handleKey(byte k) {
     if (k == KEY_BACKSPACE && cursorPos > 0) { currentMessage.remove(cursorPos - 1, 1); cursorPos--; drawCompose(); return; }
     
     if (k == KEY_ENTER && currentMessage.length() > 0) {
-      String msgWithID = String(DEVICE_ID) + ":" + currentMessage;
+      uint32_t nextCounter = txCounter + 1;
+      String msgWithID = String(DEVICE_ID) + ":" + String(nextCounter) + ":" + currentMessage;
 
       // Transmit
       Serial.print("TX: "); Serial.println(msgWithID);
@@ -425,6 +471,7 @@ void handleKey(byte k) {
       int16_t state = radio.transmit(msgWithID.c_str());
       
       if (state == RADIOLIB_ERR_NONE) {
+        txCounter = nextCounter;
         Serial.println("TX complete");
         radio.standby();
         delay(5);
@@ -486,6 +533,7 @@ void setup() {
   lcd_init();
   lcd_clear();
   drawMenu();
+  pinMode(DIO1_PIN, INPUT);
   
   Serial.begin(115200);
   delay(500);
@@ -517,41 +565,31 @@ void loop() {
   byte key = i2c_read(KB_ADDR);
   if (key != 0) { handleKey(key); delay(60); }
 
-  // Poll RX in-loop (instead of IRQ callbacks) to keep keyboard/LCD UI responsive.
-  // This is intentionally aligned with the stable navigation behavior from rBASE_v3.0.
-  // Check if RX received something
-  size_t packetLen = radio.getPacketLength(true);
-  if (packetLen > 0 && packetLen <= 128) {
-    uint8_t buf[128];
-    memset(buf, 0, sizeof(buf));
-    
-    int16_t state = radio.readData(buf, packetLen);
+  // Poll DIO1 for RX-ready and then read one packet.
+  if (digitalRead(DIO1_PIN) == HIGH) {
+    String msg = "";
+    int16_t state = radio.readData(msg);
     
     if (state == RADIOLIB_ERR_NONE) {
-      String msg = "";
-      for (size_t i = 0; i < packetLen; i++) {
-        if (buf[i] >= 32 && buf[i] <= 126) msg += (char)buf[i];
-      }
-
       Serial.print("RX: "); Serial.println(msg);
 
       // Ignore own messages
-      if (msg.startsWith(String(DEVICE_ID) + ":")) {
+      if (isOwnMessage(msg)) {
+      }
+      // Suppress repeated handling of the same packet ID.
+      else if (isDuplicatePacket(msg)) {
       } 
       // Handle new incoming message
-      // repeat same message error: receiver can re-alert repeatedly for one TX
       else if (msg.length() > 0) {
+        markPacketSeen(msg);
         recvHistory[recvCount % 5] = msg;
         recvCount++;
         
-        lastAlertedMessage = msg;
         newMessage = msg;
         showingAlert = true;
         
         currentScreen = SCREEN_NEW_MESSAGE;
         drawNewMessageScreen();
-      }
-      else if (msg.length() > 0) {
       }
     }
     else {
