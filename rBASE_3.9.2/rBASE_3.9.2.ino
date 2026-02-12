@@ -14,10 +14,6 @@ String lastAlertedMessage = "";    // tracks which message we last alerted for
 String newMessage = "";            // holds the latest received message
 bool showingAlert = false;         // true when new message alert is visible
 
-volatile bool receivedFlag = false;
-volatile bool transmittedFlag = false;
-bool txInProgress = false;
-
 // ================= I2C BIT-BANG (Direct Port) =================
 #define SDA_PIN 11  // D6 = P1.11
 #define SCL_PIN 12  // D7 = P1.12
@@ -286,15 +282,6 @@ unsigned long popupStart = 0;
 Module mod(NSS_PIN, DIO1_PIN, RST_PIN, BUSY_PIN);
 SX1262 radio(&mod);
 
-// Radio interrupt handlers
-void setRxFlag(void) {
-  receivedFlag = true;
-}
-
-void setTxFlag(void) {
-  transmittedFlag = true;
-}
-
 // ================= DRAW FUNCTIONS =================
 void drawMenu() {
   lcd_clear();
@@ -432,13 +419,13 @@ void handleKey(byte k) {
 
       // Transmit
       Serial.print("TX: "); Serial.println(msgWithID);
-      transmittedFlag = false;
       radio.standby();
       
-      int16_t state = radio.startTransmit(msgWithID.c_str());
+      int16_t state = radio.transmit(msgWithID.c_str());
       
       if (state == RADIOLIB_ERR_NONE) {
-        txInProgress = true;
+        Serial.println("TX complete");
+        radio.startReceive();
 
         // Store in sent history only after TX starts
         sentHistory[sentCount % 5] = msgWithID;
@@ -500,10 +487,6 @@ void setup() {
     Serial.print("Radio FAIL: "); Serial.println(state);
   }
 
-  // Set interrupt handlers
-  radio.setDio1Action(setRxFlag);
-  radio.setPacketSentAction(setTxFlag);
-  
   // Start listening
   state = radio.startReceive();
   if (state != RADIOLIB_ERR_NONE) {
@@ -523,30 +506,19 @@ void loop() {
   byte key = i2c_read(KB_ADDR);
   if (key != 0) { handleKey(key); delay(60); }
 
-  // Check if TX finished
-  if (transmittedFlag) {
-    transmittedFlag = false;
-    if (txInProgress) {
-      txInProgress = false;
-      Serial.println("TX complete");
-      radio.finishTransmit();
-      // Go back to RX
-      radio.startReceive();
-    }
-  }
-
+  // Poll RX in-loop (instead of IRQ callbacks) to keep keyboard/LCD UI responsive.
+  // This is intentionally aligned with the stable navigation behavior from rBASE_v3.0.
   // Check if RX received something
-  if (receivedFlag) {
-    receivedFlag = false;
-    
+  size_t packetLen = radio.getPacketLength(true);
+  if (packetLen > 0 && packetLen <= 128) {
     uint8_t buf[128];
     memset(buf, 0, sizeof(buf));
     
-    int16_t state = radio.readData(buf, 128);
+    int16_t state = radio.readData(buf, packetLen);
     
     if (state == RADIOLIB_ERR_NONE) {
       String msg = "";
-      for (int i = 0; i < 128 && buf[i] != 0; i++) {
+      for (size_t i = 0; i < packetLen; i++) {
         if (buf[i] >= 32 && buf[i] <= 126) msg += (char)buf[i];
       }
 
@@ -569,7 +541,8 @@ void loop() {
       }
       else if (msg.length() > 0) {
       }
-    } else {
+    }
+    else {
       Serial.print("RX error: "); Serial.println(state);
     }
     
