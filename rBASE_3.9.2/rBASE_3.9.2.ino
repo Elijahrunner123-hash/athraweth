@@ -6,7 +6,7 @@
   - Menu navigation with arrow keys
   - Simple transmit/receive: no ACK, alert dismissed on keypress
 */
-#define DEVICE_ID 1  // change per device if multiple
+#define DEVICE_ID 2  // change per device if multiple
 #include <RadioLib.h>
 
 // ================= GLOBAL STATE =================
@@ -420,12 +420,18 @@ void handleKey(byte k) {
       // Transmit
       Serial.print("TX: "); Serial.println(msgWithID);
       radio.standby();
+      delay(5);
       
       int16_t state = radio.transmit(msgWithID.c_str());
       
       if (state == RADIOLIB_ERR_NONE) {
         Serial.println("TX complete");
-        radio.startReceive();
+        radio.standby();
+        delay(5);
+        state = radio.startReceive();
+        if (state != RADIOLIB_ERR_NONE) {
+          Serial.print("RX rearm failed: "); Serial.println(state);
+        }
 
         // Store in sent history only after TX starts
         sentHistory[sentCount % 5] = msgWithID;
@@ -439,6 +445,11 @@ void handleKey(byte k) {
         return;
       } else {
         Serial.print("TX start failed: "); Serial.println(state);
+        // Always return to RX after a failed send attempt.
+        state = radio.startReceive();
+        if (state != RADIOLIB_ERR_NONE) {
+          Serial.print("RX rearm failed: "); Serial.println(state);
+        }
         drawCompose();
         return;
       }
@@ -528,7 +539,8 @@ void loop() {
       if (msg.startsWith(String(DEVICE_ID) + ":")) {
       } 
       // Handle new incoming message
-      else if (msg.length() > 0 && msg != lastAlertedMessage) {
+      // repeat same message error: receiver can re-alert repeatedly for one TX
+      else if (msg.length() > 0) {
         recvHistory[recvCount % 5] = msg;
         recvCount++;
         
@@ -546,7 +558,12 @@ void loop() {
       Serial.print("RX error: "); Serial.println(state);
     }
     
-    // Continue listening
-    radio.startReceive();
+    // Force mode transition before re-arming RX so the next packet is not missed.
+    radio.standby();
+    delay(2);
+    state = radio.startReceive();
+    if (state != RADIOLIB_ERR_NONE) {
+      Serial.print("RX rearm failed: "); Serial.println(state);
+    }
   }
 }
