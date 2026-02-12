@@ -1,5 +1,5 @@
 /*
-  rBASE v3.9.2 - LoRa Messenger (Simplified)
+  rBASE v4.0.0 - LoRa Messenger (Simplified)
   - Ultra-fast bit-banged I2C on D6/D7 using direct port manipulation
   - Compose and transmit messages via LoRa radio
   - Scrollable sent & received message history
@@ -256,12 +256,13 @@ enum Screen {
   SCREEN_SENT_POPUP,
   SCREEN_SENT_HISTORY,
   SCREEN_RECV_HISTORY,
-  SCREEN_NEW_MESSAGE
+  SCREEN_NEW_MESSAGE,
+  SCREEN_ABOUT
 };
 
 Screen currentScreen = SCREEN_MENU;
 
-const char* menuItems[3] = {"Compose", "Sent Messages", "Received Messages"};
+const char* menuItems[4] = {"Compose", "Sent Messages", "Received Messages", "About"};
 int menuIndex = 0;
 
 String currentMessage = "";
@@ -289,11 +290,19 @@ void drawMenu() {
   lcd_noCursor();
   lcd_setCursor(0, 0);
   lcd_print("Select Mode");
-  
+
+  int menuWindowStart = 0;
+  if (menuIndex > 2) menuWindowStart = menuIndex - 2;
+
   for (int i = 0; i < 3; i++) {
+    int itemIndex = menuWindowStart + i;
     lcd_setCursor(0, i + 1);
-    lcd_print(i == menuIndex ? "> " : "  ");
-    lcd_print(menuItems[i]);
+    if (itemIndex < 4) {
+      lcd_print(itemIndex == menuIndex ? "> " : "  ");
+      lcd_print(menuItems[itemIndex]);
+    } else {
+      lcd_print("                    ");
+    }
   }
 }
 
@@ -322,6 +331,19 @@ void drawSentPopup() {
   lcd_noCursor();
   lcd_setCursor(7, 1);
   lcd_print("Sent!");
+}
+
+void drawAboutScreen() {
+  lcd_clear();
+  lcd_noCursor();
+  lcd_setCursor(0, 0);
+  lcd_print("rBASE v4.0.0");
+  lcd_setCursor(0, 1);
+  lcd_print("Elijah Seed");
+  lcd_setCursor(0, 2);
+  lcd_print("02/12/26");
+  lcd_setCursor(0, 3);
+  lcd_print("LEFT to return");
 }
 
 String stripID(const String &msg) {
@@ -445,11 +467,12 @@ void handleKey(byte k) {
   
   if (currentScreen == SCREEN_MENU) {
     if (k == KEY_UP && menuIndex > 0) menuIndex--;
-    if (k == KEY_DOWN && menuIndex < 2) menuIndex++;
+    if (k == KEY_DOWN && menuIndex < 3) menuIndex++;
     if (k == KEY_RIGHT || k == KEY_ENTER) {
       if (menuIndex == 0) { currentScreen = SCREEN_COMPOSE; drawCompose(); return; }
       if (menuIndex == 1) { currentScreen = SCREEN_SENT_HISTORY; drawSentHistory(); return; }
       if (menuIndex == 2) { currentScreen = SCREEN_RECV_HISTORY; drawRecvHistory(); return; }
+      if (menuIndex == 3) { currentScreen = SCREEN_ABOUT; drawAboutScreen(); return; }
     }
     drawMenu();
     return;
@@ -524,6 +547,14 @@ void handleKey(byte k) {
     if (k == KEY_DOWN && recvScroll < recvCount - 1) recvScroll++;
     drawRecvHistory();
     return;
+  }
+
+  if (currentScreen == SCREEN_ABOUT) {
+    if (k == KEY_LEFT || k == KEY_ENTER) {
+      currentScreen = SCREEN_MENU;
+      drawMenu();
+      return;
+    }
   }
 }
 
