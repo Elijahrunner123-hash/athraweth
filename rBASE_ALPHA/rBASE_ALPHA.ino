@@ -1,5 +1,5 @@
 /*
-  rBASE v4.0.0 - LoRa Messenger (Simplified)
+  rBASE v4.0.0 - LoRa Messenger
   - Ultra-fast bit-banged I2C on D6/D7 using direct port manipulation
   - Compose and transmit messages via LoRa radio
   - Scrollable sent & received message history
@@ -14,11 +14,14 @@ String newMessage = "";            // holds the latest received message
 bool showingAlert = false;         // true when new message alert is visible
 uint32_t txCounter = 0;            // monotonic packet id per sender
 String lastSeenPacketId = "";      // suppress repeated RX of same packet id
+bool sleepMode = false;            // true while low-power receive-only mode is active
+volatile bool radioIrqFired = false;
+unsigned long sleepLastKeyPollMs = 0;
 
 // ================= I2C BIT-BANG (Direct Port) =================
 #define SDA_PIN 11  // D6 = P1.11
 #define SCL_PIN 12  // D7 = P1.12
-#define I2C_DELAY_NS 10  // Adjust if needed: 0=fastest, 10=stable
+#define I2C_DELAY_NS 10  // Adjust if needed: 0=fastest, 10=stable. 0 did not work for me
 
 inline void sda_low() {
   NRF_P1->OUTCLR = (1UL << SDA_PIN);
@@ -240,6 +243,16 @@ void lcd_noCursor() {
   lcd_command(LCD_DISPLAYCONTROL | _displaycontrol);
 }
 
+void lcd_displayOff() {
+  _displaycontrol &= ~LCD_DISPLAYON;
+  lcd_command(LCD_DISPLAYCONTROL | _displaycontrol);
+}
+
+void lcd_displayOn() {
+  _displaycontrol |= LCD_DISPLAYON;
+  lcd_command(LCD_DISPLAYCONTROL | _displaycontrol);
+}
+
 // ================= KEYBOARD =================
 #define KB_ADDR 0x5F
 #define KEY_LEFT 0xB4
@@ -248,6 +261,7 @@ void lcd_noCursor() {
 #define KEY_RIGHT 0xB7
 #define KEY_ENTER 0x0D
 #define KEY_BACKSPACE 0x08
+const unsigned long SLEEP_KEY_POLL_MS = 75;
 
 // ================= APP STATE =================
 enum Screen {
@@ -337,13 +351,13 @@ void drawAboutScreen() {
   lcd_clear();
   lcd_noCursor();
   lcd_setCursor(0, 0);
-  lcd_print("rBASE v4.0.0");
+  lcd_print("rBASE v4.0.1");
   lcd_setCursor(0, 1);
   lcd_print("Elijah Seed");
   lcd_setCursor(0, 2);
   lcd_print("02/12/26");
   lcd_setCursor(0, 3);
-  lcd_print("LEFT to return");
+  lcd_print("ID:athraweth2");
 }
 
 String stripID(const String &msg) {
@@ -450,6 +464,83 @@ void drawHistoryScreen(const char* title, String history[], int count, int scrol
 void drawSentHistory() { drawHistoryScreen("Sent History", sentHistory, sentCount, sentScroll); }
 void drawRecvHistory() { drawHistoryScreen("Recv History", recvHistory, recvCount, recvScroll); }
 
+void onRadioDio1Rise() {
+  radioIrqFired = true;
+}
+
+void enterSleepMode() {
+  sleepMode = true;
+  radioIrqFired = false;
+  sleepLastKeyPollMs = millis();
+
+  lcd_noCursor();
+  lcd_clear();
+  lcd_setCursor(3, 1);
+  lcd_print("Sleep Mode");
+  lcd_setCursor(0, 2);
+  lcd_print("Waiting for RX...");
+  delay(200);
+
+  lcd_displayOff();
+  _backlightval = 0;
+  i2c_write(LCD_ADDR, 0x00);
+
+  int16_t state = radio.startReceive();
+  if (state != RADIOLIB_ERR_NONE) {
+    Serial.print("RX start failed: "); Serial.println(state);
+  }
+}
+
+void exitSleepMode() {
+  sleepMode = false;
+  _backlightval = BACKLIGHT;
+  i2c_write(LCD_ADDR, _backlightval);
+  lcd_displayOn();
+}
+
+bool handleIncomingRadio() {
+  if (digitalRead(DIO1_PIN) != HIGH) return false;
+
+  String msg = "";
+  int16_t state = radio.readData(msg);
+
+  if (state == RADIOLIB_ERR_NONE) {
+    Serial.print("RX: "); Serial.println(msg);
+
+    // Ignore own messages
+    if (isOwnMessage(msg)) {
+    }
+    // Suppress repeated handling of the same packet ID.
+    else if (isDuplicatePacket(msg)) {
+    }
+    // Handle new incoming message
+    else if (msg.length() > 0) {
+      markPacketSeen(msg);
+      recvHistory[recvCount % 5] = msg;
+      recvCount++;
+
+      newMessage = msg;
+      showingAlert = true;
+
+      currentScreen = SCREEN_NEW_MESSAGE;
+      drawNewMessageScreen();
+      return true;
+    }
+  } else {
+    Serial.print("RX error: "); Serial.println(state);
+  }
+
+  // Force mode transition before re-arming RX so the next packet is not missed.
+  radio.standby();
+  delay(2);
+  state = radio.startReceive();
+  if (state != RADIOLIB_ERR_NONE) {
+    Serial.print("RX rearm failed: "); Serial.println(state);
+  }
+
+  return false;
+}
+
 // ================= KEY MAPPING =================
 char mapKey(byte k) {
   return (k >= 32 && k <= 126) ? (char)k : 0;
@@ -468,6 +559,10 @@ void handleKey(byte k) {
   if (currentScreen == SCREEN_MENU) {
     if (k == KEY_UP && menuIndex > 0) menuIndex--;
     if (k == KEY_DOWN && menuIndex < 3) menuIndex++;
+    if (k == KEY_LEFT) {
+      enterSleepMode();
+      return;
+    }
     if (k == KEY_RIGHT || k == KEY_ENTER) {
       if (menuIndex == 0) { currentScreen = SCREEN_COMPOSE; drawCompose(); return; }
       if (menuIndex == 1) { currentScreen = SCREEN_SENT_HISTORY; drawSentHistory(); return; }
@@ -565,6 +660,7 @@ void setup() {
   lcd_clear();
   drawMenu();
   pinMode(DIO1_PIN, INPUT);
+  attachInterrupt(digitalPinToInterrupt(DIO1_PIN), onRadioDio1Rise, RISING);
   
   Serial.begin(115200);
   delay(500);
@@ -586,6 +682,28 @@ void setup() {
 
 // ================= LOOP =================
 void loop() {
+  if (sleepMode) {
+    if (radioIrqFired || digitalRead(DIO1_PIN) == HIGH) {
+      radioIrqFired = false;
+      bool wake = handleIncomingRadio();
+      if (wake) {
+        exitSleepMode();
+      }
+    } else if (millis() - sleepLastKeyPollMs >= SLEEP_KEY_POLL_MS) {
+      sleepLastKeyPollMs = millis();
+      byte key = i2c_read(KB_ADDR);
+      if (key != 0) {
+        exitSleepMode();
+        currentScreen = SCREEN_MENU;
+        drawMenu();
+        delay(60);
+      }
+    } else {
+      __WFI();
+    }
+    return;
+  }
+
   // Auto-dismiss sent popup after 1 second
   if (currentScreen == SCREEN_SENT_POPUP && millis() - popupStart > 1000) {
     currentScreen = SCREEN_MENU;
@@ -596,43 +714,5 @@ void loop() {
   byte key = i2c_read(KB_ADDR);
   if (key != 0) { handleKey(key); delay(60); }
 
-  // Poll DIO1 for RX-ready and then read one packet.
-  if (digitalRead(DIO1_PIN) == HIGH) {
-    String msg = "";
-    int16_t state = radio.readData(msg);
-    
-    if (state == RADIOLIB_ERR_NONE) {
-      Serial.print("RX: "); Serial.println(msg);
-
-      // Ignore own messages
-      if (isOwnMessage(msg)) {
-      }
-      // Suppress repeated handling of the same packet ID.
-      else if (isDuplicatePacket(msg)) {
-      } 
-      // Handle new incoming message
-      else if (msg.length() > 0) {
-        markPacketSeen(msg);
-        recvHistory[recvCount % 5] = msg;
-        recvCount++;
-        
-        newMessage = msg;
-        showingAlert = true;
-        
-        currentScreen = SCREEN_NEW_MESSAGE;
-        drawNewMessageScreen();
-      }
-    }
-    else {
-      Serial.print("RX error: "); Serial.println(state);
-    }
-    
-    // Force mode transition before re-arming RX so the next packet is not missed.
-    radio.standby();
-    delay(2);
-    state = radio.startReceive();
-    if (state != RADIOLIB_ERR_NONE) {
-      Serial.print("RX rearm failed: "); Serial.println(state);
-    }
-  }
+  handleIncomingRadio();
 }
